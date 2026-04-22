@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Bobo's Builder Buddies</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; touch-action: none; user-select: none; -webkit-user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #87CEEB; font-family: 'Comic Sans MS', 'Chalkboard SE', 'Marker Felt', sans-serif; }
+  #gameCanvas { display: block; width: 100vw; height: 100vh; }
+  #muteBtn {
+    position: absolute; top: 10px; right: 10px; width: 50px; height: 50px;
+    border: none; border-radius: 50%; background: #FFD700; font-size: 24px;
+    cursor: pointer; box-shadow: 0 4px 0 #E6AC00; z-index: 10; transition: transform 0.1s;
+  }
+  #muteBtn:active { transform: translateY(4px); box-shadow: 0 0 0 #E6AC00; }
+  #ui {
+    position: absolute; top: 6px; left: 0; width: 100%; text-align: center;
+    pointer-events: none; color: #fff; text-shadow: 2px 2px 0px #333;
+    z-index: 5;
+  }
+  #ui h1 { margin: 0; font-size: 5.5vmin; }
+  #ui p { margin: 2px 0 0; font-size: 3vmin; }
+  #winScreen {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    background: rgba(0,0,0,0.5); display: none; align-items: center; justify-content: center; flex-direction: column;
+    color: #fff; text-align: center; pointer-events: auto; z-index: 20;
+  }
+  #winScreen h2 {
+    font-size: 9vmin; margin: 0 0 8px;
+    text-shadow: 3px 3px 0 #FF6B6B, -2px -2px 0 #4ECDC4;
+    animation: popIn 0.6s cubic-bezier(.175,.885,.32,1.275) forwards;
+  }
+  #winScreen p { font-size: 4.5vmin; margin: 0; }
+  #restartBtn {
+    margin-top: 20px; padding: 12px 32px; font-size: 4vmin;
+    border: none; border-radius: 50px; background: #FF6B6B;
+    color: #fff; font-weight: bold; cursor: pointer;
+    box-shadow: 0 5px 0 #C0392B; pointer-events: auto; font-family: inherit;
+  }
+  #restartBtn:active { transform: translateY(4px); box-shadow: 0 1px 0 #C0392B; }
+  @keyframes popIn {
+    from { transform: scale(0.3); opacity: 0; }
+    to   { transform: scale(1); opacity: 1; }
+  }
+</style>
+</head>
+<body>
+<button id="muteBtn" aria-label="Mute">🔊</button>
+<div id="ui">
+  <h1>🏗️ Builder Buddies</h1>
+  <p>Click a block → a buddy fetches it!</p>
+</div>
+<canvas id="gameCanvas"></canvas>
+<div id="winScreen">
+  <h2>Good Game, Bobo!</h2>
+  <p>You built the house together! 🎉🏠</p>
+  <button id="restartBtn">Build Again</button>
+</div>
+
+<script>
+/* ---------- Audio ---------- */
+let audioCtx = null, muted = false;
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function playTone(freq, type, duration, vol = 0.15, when = 0) {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime + when;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t + duration);
+}
+function playPop() { playTone(600, 'sine', 0.08, 0.12); playTone(900, 'sine', 0.1, 0.08, 0.03); }
+function playRun() { playTone(200, 'triangle', 0.05, 0.04); }
+function playPlace() { playTone(440, 'sine', 0.1, 0.15); playTone(660, 'sine', 0.15, 0.1, 0.05); }
+function playCheer() {
+  [523,659,784,1047].forEach((f,i)=>playTone(f,'square',0.2,0.08,i*0.12));
+}
+function speak(text) {
+  if ('speechSynthesis' in window) {
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 0.9; u.pitch = 1.3; u.volume = 1;
+    window.speechSynthesis.speak(u);
+  }
+}
+
+/* ---------- Canvas ---------- */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize() { W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------- Game State ---------- */
+const COLORS = [
+  {name:'red',    fill:'#FF6B6B', stroke:'#CC0000'},
+  {name:'blue',   fill:'#4ECDC4', stroke:'#006666'},
+  {name:'yellow', fill:'#FFE66D', stroke:'#CCAA00'},
+  {name:'green',  fill:'#95E1D3', stroke:'#2E8B57'},
+  {name:'orange', fill:'#FFA07A', stroke:'#CC5500'},
+  {name:'purple', fill:'#DDA0DD', stroke:'#9932CC'},
+];
+
+// Blueprint: house structure as grid positions relative to center top
+// Each block: {gx, gy, colorIndex, placed}
+const BLUEPRINT = [
+  {gx:0, gy:0, c:0}, {gx:1, gy:0, c:1}, {gx:2, gy:0, c:2},
+  {gx:0, gy:1, c:3}, {gx:1, gy:1, c:4}, {gx:2, gy:1, c:5},
+  {gx:0, gy:2, c:0}, {gx:1, gy:2, c:2}, {gx:2, gy:2, c:1},
+  {gx:0, gy:3, c:3}, {gx:2, gy:3, c:4},
+  {gx:0, gy:4, c:5}, {gx:1, gy:4, c:0}, {gx:2, gy:4, c:1},
+];
+
+let blocks = [];
+let buddies = [];
+let particles = [];
+let clouds = [];
+let gameOver = false;
+let blockSpawnTimer = 0;
+let placedCount = 0;
+
+/* ---------- Helpers ---------- */
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+function rand(a,b){ return Math.random()*(b-a)+a; }
+function drawRoundRect(x,y,w,h,r,fill,stroke){
+  ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h);
+  ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
+  if(fill){ ctx.fillStyle=fill; ctx.fill(); }
+  if(stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=3; ctx.stroke(); }
+}
+function drawEmoji(emoji,x,y,size){
+  ctx.font = size+'px serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(emoji,x,y);
+}
+
+/* ---------- Classes ---------- */
+class Cloud {
+  constructor(){ this.x=rand(-200,W); this.y=rand(20,H*0.25); this.speed=rand(0.2,0.6); this.scale=rand(0.6,1.2); }
+  update(){ this.x+=this.speed; if(this.x>W+150) this.x=-150; }
+  draw(){
+    ctx.save(); ctx.translate(this.x,this.y); ctx.scale(this.scale,this.scale);
+    ctx.fillStyle='rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(0,0,30,0,Math.PI*2); ctx.arc(40,0,40,0,Math.PI*2); ctx.arc(80,0,30,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+class Particle {
+  constructor(x,y,color){
+    this.x=x; this.y=y; this.vx=rand(-3,3); this.vy=rand(-5,-1); this.life=1; this.color=color; this.size=rand(4,8);
+  }
+  update(){ this.x+=this.vx; this.y+=this.vy; this.vy+=0.15; this.life-=0.015; }
+  draw(){ ctx.globalAlpha=Math.max(0,this.life); ctx.fillStyle=this.color; ctx.beginPath(); ctx.arc(this.x,this.y,this.size,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1; }
+}
+
+class Block {
+  constructor(){
+    this.r = Math.min(W,H)*0.045;
+    this.x = rand(this.r+20, W-this.r-20);
+    this.y = rand(H*0.35, H*0.65);
+    this.c = Math.floor(Math.random()*COLORS.length);
+    this.vx = rand(-1.5,1.5); this.vy = rand(-1,1);
+    this.held = false;
+    this.scale = 1;
+  }
+  update(){
+    if(this.held) return;
+    this.x += this.vx; this.y += this.vy;
+    if(this.x < this.r || this.x > W-this.r) this.vx *= -1;
+    if(this.y < H*0.3 || this.y > H*0.75) this.vy *= -1;
+  }
+  draw(){
+    ctx.save(); ctx.translate(this.x,this.y); ctx.scale(this.scale,this.scale);
+    drawRoundRect(-this.r,-this.r,this.r*2,this.r*2,this.r*0.3,COLORS[this.c].fill,COLORS[this.c].stroke);
+    // shine
+    ctx.fillStyle='rgba(255,255,255,0.4)'; ctx.beginPath(); ctx.ellipse(-this.r*0.2,-this.r*0.3,this.r*0.35,this.r*0.2,-0.3,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+class Buddy {
+  constructor(emoji, x){
+    this.emoji = emoji; this.x = x; this.y = H - 70;
+    this.tx = x; this.ty = this.y; this.state = 'idle'; // idle, runto, carry, runback
+    this.targetBlock = null; this.targetSlot = null;
+    this.speed = 4; this.bounce = 0;
+  }
+  update(){
+    this.bounce += 0.15;
+    if(this.state === 'idle') return;
+    const dx = this.tx - this.x; const dy = this.ty - this.y;
+    const d = Math.hypot(dx,dy);
+    if(d < this.speed){ this.x = this.tx; this.y = this.ty; this.arrive(); }
+    else { this.x += (dx/d)*this.speed; this.y += (dy/d)*this.speed; }
+  }
+  arrive(){
+    if(this.state === 'runto'){
+      if(this.targetBlock && blocks.includes(this.targetBlock)){
+        this.state = 'carry';
+        this.targetBlock.held = true;
+        // find matching unplaced slot
+        const slot = BLUEPRINT.find(s => !s.placed && s.c === this.targetBlock.c);
+        if(slot){ this.targetSlot = slot; this.goToSlot(slot); }
+        else { this.state='runback'; this.tx=this.x; this.ty=H-70; this.targetBlock.held=false; this.targetBlock=null; }
+      } else { this.state='idle'; this.targetBlock=null; }
+    } else if(this.state === 'carry'){
+      if(this.targetBlock && this.targetSlot){
+        this.targetSlot.placed = true;
+        blocks.splice(blocks.indexOf(this.targetBlock),1);
+        this.targetBlock = null; this.targetSlot = null;
+        placedCount++;
+        playPlace();
+        // particles
+        const bp = getBlueprintPos(this.targetSlot.gx, this.targetSlot.gy);
+        for(let i=0;i<8;i++) particles.push(new Particle(bp.x, bp.y, COLORS[this.targetSlot.c].fill));
+        if(placedCount >= BLUEPRINT.length) { endGame(); }
+      }
+      this.state = 'runback'; this.tx = this.x; this.ty = H-70;
+    } else if(this.state === 'runback'){
+      this.state = 'idle';
+    }
+  }
+  goToBlock(block){ this.state='runto'; this.targetBlock=block; this.tx=block.x; this.ty=block.y+block.r+30; playRun(); }
+  goToSlot(slot){ const bp=getBlueprintPos(slot.gx,slot.gy); this.tx=bp.x; this.ty=bp.y+slotSize*0.5+25; }
+  draw(){
+    const bob = Math.sin(this.bounce)*4;
+    ctx.save(); ctx.translate(this.x, this.y + bob);
+    // shadow
+    ctx.fillStyle='rgba(0,0,0,0.2)'; ctx.beginPath(); ctx.ellipse(0,25,18,6,0,0,Math.PI*2); ctx.fill();
+    drawEmoji(this.emoji,0,0,40);
+    // thought bubble if idle
+    if(this.state==='idle'){
+      ctx.fillStyle='rgba(255,255,255,0.7)'; ctx.beginPath(); ctx.arc(22,-28,10,0,Math.PI*2); ctx.arc(30,-36,6,0,Math.PI*2); ctx.fill();
+    }
+    // carrying block
+    if(this.state==='carry' && this.targetBlock){
+      const b = this.targetBlock; ctx.translate(0,-35); ctx.scale(0.7,0.7);
+      drawRoundRect(-b.r,-b.r,b.r*2,b.r*2,b.r*0.3,COLORS[b.c].fill,COLORS[b.c].stroke);
+    }
+    ctx.restore();
+  }
+}
+
+/* ---------- Blueprint Layout ---------- */
+let slotSize = 50;
+let bpOffsetX = 0, bpOffsetY = 0;
+function calcBlueprintLayout(){
+  slotSize = Math.min(W/5, H/9, 70);
+  const cols = 3; const rows = 5;
+  bpOffsetX = W/2 - (cols*slotSize)/2 + slotSize/2;
+  bpOffsetY = H*0.12;
+}
+function getBlueprintPos(gx, gy){
+  return { x: bpOffsetX + gx*slotSize*1.1, y: bpOffsetY + gy*slotSize*1.1 };
+}
+function drawBlueprint(){
+  const cols=3, rows=5;
+  // panel background
+  const pw = cols*slotSize*1.1 + 20; const ph = rows*slotSize*1.1 + 20;
+  ctx.fillStyle='rgba(255,255,255,0.25)'; ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.lineWidth=2;
+  drawRoundRect(W/2-pw/2, bpOffsetY-15, pw, ph, 15, true, true);
+  // roof outline
+  ctx.beginPath(); ctx.moveTo(W/2-pw/2+10, bpOffsetY-5); ctx.lineTo(W/2, bpOffsetY-45); ctx.lineTo(W/2+pw/2-10, bpOffsetY-5); ctx.strokeStyle='#FF6B6B'; ctx.lineWidth=4; ctx.stroke();
+  ctx.fillStyle='rgba(255,107,107,0.3)'; ctx.fill();
+  // slots
+  BLUEPRINT.forEach(s => {
+    const p = getBlueprintPos(s.gx, s.gy);
+    if(s.placed){
+      drawRoundRect(p.x-slotSize/2, p.y-slotSize/2, slotSize, slotSize, 8, COLORS[s.c].fill, COLORS[s.c].stroke);
+      ctx.fillStyle='rgba(255,255,255,0.4)'; ctx.beginPath(); ctx.ellipse(p.x-slotSize*0.1, p.y-slotSize*0.15, slotSize*0.2, slotSize*0.1, -0.3, 0, Math.PI*2); ctx.fill();
+    } else {
+      ctx.setLineDash([6,4]); ctx.strokeStyle='rgba(255,255,255,0.6)'; ctx.lineWidth=2;
+      ctx.strokeRect(p.x-slotSize/2, p.y-slotSize/2, slotSize, slotSize);
+      ctx.setLineDash([]);
+      // ghost color hint (very faint)
+      ctx.fillStyle=COLORS[s.c].fill+'22';
+      ctx.fillRect(p.x-slotSize/2, p.y-slotSize/2, slotSize, slotSize);
+    }
+  });
+  // progress dots
+  const done = BLUEPRINT.filter(s=>s.placed).length;
+  ctx.fillStyle='#fff'; ctx.font='bold 14px Comic Sans MS'; ctx.textAlign='center';
+  ctx.fillText(done+' / '+BLUEPRINT.length, W/2, bpOffsetY+rows*slotSize*1.1+18);
+}
+
+/* ---------- Init ---------- */
+function init(){
+  calcBlueprintLayout();
+  blocks = [];
+  buddies = [
+    new Buddy('🐻', W*0.15),
+    new Buddy('🐰', W*0.38),
+    new Buddy('🐱', W*0.62),
+    new Buddy('🐶', W*0.85),
+  ];
+  particles = [];
+  clouds = [new Cloud(), new Cloud(), new Cloud()];
+  gameOver = false;
+  blockSpawnTimer = 0;
+  placedCount = 0;
+  BLUEPRINT.forEach(s=>s.placed=false);
+  document.getElementById('winScreen').style.display='none';
+  // initial blocks
+  for(let i=0;i<5;i++) spawnBlock();
+}
+function spawnBlock(){
+  if(blocks.length < 8 && !gameOver) blocks.push(new Block());
+}
+
+function endGame(){
+  gameOver = true;
+  playCheer();
+  speak('Good Game, Bobo!');
+  setTimeout(()=>{
+    document.getElementById('winScreen').style.display='flex';
+  }, 600);
+}
+
+/* ---------- Input ---------- */
+function handleInput(clientX, clientY){
+  initAudio();
+  if(gameOver) return;
+  // find clicked block
+  for(let b of blocks){
+    if(b.held) continue;
+    if(Math.hypot(b.x-clientX, b.y-clientY) < b.r + 10){
+      // find nearest idle buddy
+      const idle = buddies.filter(bu=>bu.state==='idle');
+      if(idle.length===0) return;
+      let nearest = idle[0]; let nd = dist(nearest, b);
+      for(let bu of idle){ const d=dist(bu,b); if(d<nd){nd=d; nearest=bu;} }
+      nearest.goToBlock(b);
+      return;
+    }
+  }
+}
+canvas.addEventListener('pointerdown', e=>{ handleInput(e.clientX, e.clientY); });
+canvas.addEventListener('touchstart', e=>{ e.preventDefault(); for(let t of e.changedTouches) handleInput(t.clientX, t.clientY); }, {passive:false});
+
+/* ---------- Loop ---------- */
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  // sky gradient
+  const grd = ctx.createLinearGradient(0,0,0,H); grd.addColorStop(0,'#87CEEB'); grd.addColorStop(0.5,'#B0E0E6'); grd.addColorStop(1,'#98D8C8'); ctx.fillStyle=grd; ctx.fillRect(0,0,W,H);
+  // grass
+  ctx.fillStyle='#7CFC00'; ctx.fillRect(0,H-50,W,50);
+  ctx.fillStyle='#32CD32'; ctx.fillRect(0,H-30,W,30);
+  // clouds
+  clouds.forEach(c=>{c.update();c.draw();});
+  // blueprint
+  drawBlueprint();
+  // blocks
+  blocks.forEach(b=>{b.update();b.draw();});
+  // buddies
+  buddies.forEach(bu=>{bu.update();bu.draw();});
+  // particles
+  particles = particles.filter(p=>p.life>0); particles.forEach(p=>{p.update();p.draw();});
+  // spawn timer
+  if(!gameOver){ blockSpawnTimer++; if(blockSpawnTimer>90){ spawnBlock(); blockSpawnTimer=0; } }
+  requestAnimationFrame(loop);
+}
+
+/* ---------- UI ---------- */
+document.getElementById('muteBtn').addEventListener('click', e=>{ e.stopPropagation(); muted=!muted; document.getElementById('muteBtn').textContent = muted?'🔇':'🔊'; });
+document.getElementById('restartBtn').addEventListener('click', e=>{ e.stopPropagation(); init(); });
+
+window.addEventListener('resize', ()=>{ resize(); calcBlueprintLayout(); buddies.forEach((bu,i)=>{ const xs=[0.15,0.38,0.62,0.85]; bu.x=W*xs[i]; bu.y=H-70; bu.tx=bu.x; bu.ty=bu.y; }); });
+
+init();
+loop();
+</script>
+</body>
+</html>
